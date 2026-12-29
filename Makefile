@@ -60,4 +60,8 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/cabask $(DESTDIR)$(PREFIX)/share/applications/cabask.desktop \
 		$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/cabask.svg
 
-.PHONY: all apk check test install uninstall
+.PHONY: all apk check test install uninstall clean
+
+clean:
+	rm -f cabask cabask.apk
+	rm -rf CabAsk.app shots
