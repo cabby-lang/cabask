@@ -1272,8 +1272,12 @@ object asker : gui.window {
 		if EditingKey {
 			Field.insert Text.replace("\n", "")
 		} else {
+			// (typing begun by the keys themselves: the box opened, but not
+			// made fresh, which would lose the letters coming after this one)
 			if !Typing && !SettingsOpen {
-				set_typing true
+				Typing = true
+				C.set_typing true
+				C.set_input "sentences"
 			}
 			Writing.insert Text.replace("\n", " ")
 		}
