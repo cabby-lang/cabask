@@ -1,0 +1,198 @@
+// brain.cby -- CabAsk's other brain: Gemini (Google's, its free tier, with
+// a key of yours), for what the offline one doesn't know. It's told what
+// CabAsk can do, and answers with what to say and, if it's one of those
+// things, the deed, in the same parts the offline brain makes out (so the
+// window does it the same way, asking first for anything that sends or
+// calls). A thinker asks on a thread of its own, so the window keeps going
+// while it waits.
+
+use threads
+use networks
+use json
+use files
+use shell
+use time
+use local understand
+
+str brain.instructions const str &Today, const str &Now {
+	str S = "You are CabAsk, a helpful, brief voice assistant on the user's phone and computer. "
+	S += "Today is " + Today + " and the time is " + Now + ". Answer in one to three short sentences, plainly, as speech: no lists or markdown. "
+	S += "If the user asks you to do one of these things, set kind and its parts, and say briefly what you're doing: "
+	S += "time; date; timer (minutes: its length in SECONDS; words: what it's for); alarm (time hh:mm, day yyyy-mm-dd); "
+	S += "event (words: its title, day yyyy-mm-dd, time hh:mm or empty, minutes: a reminder's minutes before, or -1); agenda (day: what's on that day); "
+	S += "text (who: the contact's name as said, words: the message, written as the user would send it); call (who); "
+	S += "open (words: the app's name); volume or brightness (way: up, down, mute, unmute or to; level 0-100 or -1); torch (way: on or off); "
+	S += "settings (words: wifi, bluetooth, battery or settings). "
+	S += "For anything else (a question, a fact, putting something into Latin, a chat), kind is unknown and say is your whole answer. "
+	S += "Latin is written with macrons on long vowels. Never pretend you did something you can't do."
+	return S
+}
+
+json brain.schema {
+	json S = json.read "{\"type\":\"OBJECT\",\"properties\":{\"say\":{\"type\":\"STRING\"},\"kind\":{\"type\":\"STRING\",\"enum\":[\"time\",\"date\",\"timer\",\"alarm\",\"event\",\"agenda\",\"text\",\"call\",\"open\",\"volume\",\"brightness\",\"torch\",\"settings\",\"unknown\"]},\"who\":{\"type\":\"STRING\"},\"words\":{\"type\":\"STRING\"},\"day\":{\"type\":\"STRING\"},\"time\":{\"type\":\"STRING\"},\"minutes\":{\"type\":\"INTEGER\"},\"level\":{\"type\":\"INTEGER\"},\"way\":{\"type\":\"STRING\"}},\"required\":[\"say\",\"kind\"]}"
+	return S
+}
+
+// a deed, from Gemini's answer (its JSON, as text)
+deed brain.deed_of const str &Answer {
+	deed D = {.Minutes = -1}
+	json J = json.read Answer
+	D.Kind = J["kind"].str_or "unknown"
+	D.Say = J["say"].str_or ""
+	D.Who = J["who"].str_or ""
+	D.Words = J["words"].str_or ""
+	D.Day = J["day"].str_or ""
+	D.Time = J["time"].str_or ""
+	D.Minutes = (int)J["minutes"].long_or(-1)
+	D.Level = (int)J["level"].long_or(-1)
+	D.Way = J["way"].str_or ""
+	return D
+}
+
+object thinker : threads.worker {
+	// what it's given
+	str Key
+	str Model = "gemini-3.8-flash"
+	str Instructions
+	json Turns                   // the conversation so far: {"role": "user" or "model", "text": ...}
+	str LogPath                  // (each asking written down, never the key)
+	// what it works out
+	bool Ok
+	str Problem
+	str Answer                   // its JSON, as text
+
+	void work {
+		Ok = false
+		Problem = ""
+		Answer = ""
+		if Key.length == 0 {
+			Problem = "Gemini needs your key: open the settings, then Gemini's key"
+			return
+		}
+		json Body = json.lookup
+		json Sys = json.lookup
+		json SysParts = json.list
+		json SysText = json.lookup
+		SysText["text"] = Instructions.copy
+		SysParts.add SysText
+		Sys["parts"] = SysParts
+		Body["systemInstruction"] = Sys
+		json Contents = json.list
+		for i in Turns.length {
+			json T = Turns[i]
+			json C = json.lookup
+			C["role"] = T["role"].str
+			json Parts = json.list
+			json P = json.lookup
+			P["text"] = T["text"].str
+			Parts.add P
+			C["parts"] = Parts
+			Contents.add C
+		}
+		Body["contents"] = Contents
+		json Config = json.lookup
+		Config["responseMimeType"] = "application/json"
+		Config["responseSchema"] = brain.schema
+		Config["temperature"] = 1.0
+		Config["maxOutputTokens"] = 1024
+		json Thinking = json.lookup
+		Thinking["thinkingLevel"] = "LOW"
+		Config["thinkingConfig"] = Thinking
+		Body["generationConfig"] = Config
+		// ($CABASK_GEMINI: another address for it, a pretend one's, for the tests)
+		str Base = shell.has("CABASK_GEMINI") ? shell.get("CABASK_GEMINI") : "https://generativelanguage.googleapis.com"
+		str Url = Base + "/v1beta/models/" + Model + ":generateContent"
+		for Try in 3 {
+			networks.request R = networks.request_to Url
+			R.set_method "POST"
+			R.set_header "x-goog-api-key", Key
+			R.set_json Body
+			R.set_timeout 60
+			long Began = (long)time.now / 1000000
+			int Status = R.send
+			log_try Status, (long)time.now / 1000000 - Began, R
+			str Said = Status == 0 ? "" : R.answer
+			if Status == 400 && Body["generationConfig"].has("thinkingConfig") && Said.contains("hinking") {
+				Body["generationConfig"].remove "thinkingConfig"
+				continue
+			}
+			if (Status == 503 || Status == 500) && Try < 2 {
+				time.sleep time.seconds(2.0 * (double)(Try + 1))
+				continue
+			}
+			str Text = answer_of R, Status
+			if Text.length == 0 {
+				return
+			}
+			long From = Text.find "{"
+			long To = -1
+			for long I = 0; I < Text.length; I++ {
+				if Text[I] == '}' {
+					To = I
+				}
+			}
+			str Part = From >= 0 && To > From ? Text[From to To] : ""
+			if Part.length == 0 || !json.can_read(Part) {
+				Problem = "Gemini's answer wasn't in the form asked for"
+				return
+			}
+			Answer = Part.copy
+			Ok = true
+			return
+		}
+	}
+
+	void log_try int Status, long Took, networks.request &R {
+		if LogPath.length == 0 {
+			return
+		}
+		str Was = files.exists(LogPath) ? files.read(LogPath) : ""
+		if Was.length > 20000 {
+			Was = Was[Was.length - 10000 to]
+		}
+		str Said = Status == 0 ? "(" + R.error + ")" : R.answer
+		if Said.length > 600 {
+			Said = Said[0 to 599] + "…"
+		}
+		files.write LogPath, Was + "status " + Status.text + " after " + Took.text + " ms, " + Model + ": " + Said.replace("\n", " ") + "\n"
+	}
+
+	str answer_of networks.request &R, int Status {
+		if Status == 0 {
+			Problem = "Gemini couldn't be reached: " + R.error
+			return ""
+		}
+		if Status == 429 {
+			Problem = "Gemini's free allowance is used up for now: try again in a minute"
+			return ""
+		}
+		if Status == 401 || Status == 403 {
+			Problem = "Gemini didn't take the key (" + Status.text + "): check it in the settings"
+			return ""
+		}
+		if !R.worked {
+			str A = R.answer
+			str Why = json.can_read(A) ? json.read(A)["error"]["message"].str_or("") : ""
+			Problem = "Gemini said " + Status.text + (Why.length > 0 ? ": " + Why : "")
+			return ""
+		}
+		str A = R.answer
+		if !json.can_read(A) {
+			Problem = "Gemini's answer couldn't be read"
+			return ""
+		}
+		json Got = json.read A
+		json Parts = Got["candidates"][0]["content"]["parts"]
+		if Parts.is_missing || !Parts.is_list || Parts.length == 0 {
+			Problem = "Gemini gave no answer"
+			return ""
+		}
+		str Out = ""
+		for P in Parts {
+			if P["text"].is_str && !P["thought"].bool_or(false) {
+				Out = P["text"].str
+			}
+		}
+		return Out
+	}
+}

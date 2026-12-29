@@ -1,0 +1,656 @@
+// understand.cby -- what's asked, made out on the phone or computer itself,
+// with nothing sent anywhere: CabAsk's offline brain. It knows the everyday
+// things (the time, timers and alarms, your calendar, texts and calls,
+// opening apps, the volume, the brightness, the torch) by the shapes
+// they're asked in, and says so when it doesn't know something (Gemini,
+// switched on, answers the rest).
+//
+// What it makes out is a deed: what to do, and the parts of it (who, what
+// words, which day, what time, how many minutes...). The window does it,
+// asking first for anything that sends or calls.
+
+use dates
+use strings
+
+struct deed {
+	str Kind         // "time", "date", "timer", "alarm", "event", "agenda", "text", "call", "open",
+	                 // "volume", "brightness", "torch", "settings", "latin", "help", "thanks", "unknown"
+	str Who          // a contact, as said ("Sam")
+	str Words        // a text's words; an event's title; an app's name; a phrase to put into Latin
+	str Day          // "2026-12-31"
+	str Time         // "16:00" ("": none said)
+	bool DaySaid     // the day was said (not today's, taken for granted)
+	int Minutes      // a timer's; a reminder's, before ("remind me an hour before": 60; -1 none)
+	int Level = -1   // the volume's or brightness's, from 0 to 100 (-1: none said)
+	str Way          // "up", "down", "on", "off", "mute", "unmute", "to"
+	str Say          // what to answer, once it's done (a brain's own words)
+}
+
+// ---- numbers, said as words or written
+
+int understand.number_word const str &W {
+	list str Words = {"zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty"}
+	for I in Words.length {
+		if Words[I] == W {
+			return (int)I
+		}
+	}
+	if W == "a" || W == "an" {
+		return 1
+	}
+	if W == "thirty" {
+		return 30
+	}
+	if W == "forty" || W == "fourty" {
+		return 40
+	}
+	if W == "fifty" {
+		return 50
+	}
+	if W == "sixty" {
+		return 60
+	}
+	if W == "ninety" {
+		return 90
+	}
+	if W.length > 0 && W.length < 6 && W.is_int {
+		return W.to_int
+	}
+	return -1
+}
+
+// ---- the words: lower case, the punctuation gone, filler taken off the front
+
+list str understand.words_of const str &Said {
+	str T = Said.lower
+	str Clean
+	for I in T.length {
+		char Ch = T[I]
+		if Ch == '?' || Ch == '!' || Ch == ',' || Ch == '"' || Ch == '.' {
+			Clean += " "
+		} else {
+			Clean += T[I to I]
+		}
+	}
+	list str Out
+	for W in Clean.split " " {
+		if W.length > 0 {
+			Out.add W.copy
+		}
+	}
+	// (hey, please, can you, could you, would you...: what's asked comes after)
+	list str Filler = {"hey", "ok", "okay", "please", "can", "could", "would", "will", "you", "cabask", "um", "so"}
+	while Out.length > 0 && understand.within(Filler, Out[0]) {
+		Out.remove_at 0
+	}
+	while Out.length > 0 && Out[Out.length - 1] == "please" {
+		long Last = Out.length - 1
+		Out.remove_at Last
+	}
+	return Out
+}
+
+bool understand.within const list str &Some, const str &W {
+	for S in Some {
+		if S == W {
+			return true
+		}
+	}
+	return false
+}
+
+str understand.join const list str &Words, long From, long To {
+	str Out
+	for long I = From; I < To && I < Words.length; I++ {
+		if Out.length > 0 {
+			Out += " "
+		}
+		Out += Words[I]
+	}
+	return Out
+}
+
+// where a word is, from From (-1: it isn't)
+long understand.find const list str &Words, const str &W, long From {
+	for long I = From; I < Words.length; I++ {
+		if Words[I] == W {
+			return I
+		}
+	}
+	return -1
+}
+
+bool understand.has const list str &Words, const str &W {
+	return understand.find(Words, W, 0) >= 0
+}
+
+// the words as said, in their own case (a text's, an event's title)
+str understand.said_part const str &Said, const str &After {
+	str Lower = Said.lower
+	long At = Lower.find After
+	if At < 0 {
+		return ""
+	}
+	return Said[At + After.length to].trim
+}
+
+// ---- days and times
+
+str understand.day_text date D {
+	return D.format "yyyy-mm-dd"
+}
+
+// a day said ("today", "tomorrow", "thursday", "friday week"...), from
+// Today: "" if none was
+str understand.day_in const list str &Words, date Today {
+	list str Days = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
+	for I in Words.length {
+		str W = Words[I].copy
+		if W == "today" || W == "tonight" {
+			return understand.day_text Today
+		}
+		if W == "tomorrow" {
+			return understand.day_text Today + 1
+		}
+		for J in Days.length {
+			if W == Days[J] || W == Days[J] + "s" {
+				// the next one: today's, if it's today (the next week's, said "next")
+				long Want = (long)J
+				long Is = understand.weekday_of Today
+				long Ahead = (Want - Is + 7) % 7
+				if I > 0 && Words[I - 1] == "next" && Ahead == 0 {
+					Ahead = 7
+				}
+				return understand.day_text Today + Ahead
+			}
+		}
+	}
+	return ""
+}
+
+// Monday 0 ... Sunday 6
+long understand.weekday_of date D {
+	list str Days = {"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"}
+	str W = D.format "dddd"
+	for I in Days.length {
+		if Days[I] == W {
+			return (long)I
+		}
+	}
+	return 0
+}
+
+// a time said ("at four", "at 4:30", "at half past four", "at 7am",
+// "at noon"): "16:00", or "" if none was. Morning says a plain hour is the
+// morning's (an alarm's); otherwise 1 to 7 are the afternoon's.
+str understand.time_in const list str &Words, bool Morning {
+	for long I = 0; I < Words.length; I++ {
+		str W = Words[I].copy
+		if W == "noon" || W == "midday" {
+			return "12:00"
+		}
+		if W == "midnight" {
+			return "00:00"
+		}
+		if W != "at" && W != "for" && W != "by" && W != "from" {
+			continue
+		}
+		long At = I + 1
+		if At >= Words.length {
+			continue
+		}
+		int Hour = -1
+		int Minute = 0
+		str A = Words[At].copy
+		// half past four, quarter past four, quarter to five
+		if (A == "half" || A == "quarter") && At + 2 < Words.length && (Words[At + 1] == "past" || Words[At + 1] == "to") {
+			int H = understand.number_word Words[At + 2]
+			if H >= 0 {
+				int Part = A == "half" ? 30 : 15
+				Hour = Words[At + 1] == "past" ? H : H - 1
+				Minute = Words[At + 1] == "past" ? Part : 60 - Part
+				At += 2
+				if !Morning && Hour >= 1 && Hour <= 7 {
+					Hour += 12
+				}
+			}
+		} else {
+			str Am = ""
+			str Num = A.copy
+			if Num.ends_with("am") || Num.ends_with("pm") {
+				Am = Num[Num.length - 2 to]
+				Num = Num[0 to Num.length - 3]
+			}
+			long Colon = Num.find ":"
+			if Colon > 0 {
+				str Hours = Num[0 to Colon - 1]
+				str Mins = Num[Colon + 1 to]
+				Hour = understand.number_word Hours
+				Minute = understand.number_word Mins
+			} else {
+				Hour = understand.number_word Num
+				// four thirty, four fifteen
+				if Hour >= 0 && At + 1 < Words.length {
+					int M = understand.number_word Words[At + 1]
+					if M >= 10 && M < 60 && Words[At + 1] != "a" {
+						Minute = M
+						At++
+					}
+				}
+			}
+			if Am.length == 0 && At + 1 < Words.length && (Words[At + 1] == "am" || Words[At + 1] == "pm" || Words[At + 1] == "a.m" || Words[At + 1] == "p.m") {
+				Am = Words[At + 1][0 to 0] + "m"
+			}
+			if Am.length == 0 && At + 2 < Words.length && Words[At + 1] == "in" && Words[At + 2] == "the" && At + 3 < Words.length {
+				Am = Words[At + 3] == "morning" ? "am" : "pm"
+			}
+			if Am.length == 0 && understand.has(Words, "tonight") {
+				Am = "pm"
+			}
+			if Hour >= 1 && Hour <= 12 && Am == "pm" && Hour != 12 {
+				Hour += 12
+			} else if Hour == 12 && Am == "am" {
+				Hour = 0
+			} else if Am.length == 0 && !Morning && Hour >= 1 && Hour <= 7 {
+				Hour += 12
+			}
+		}
+		if Hour >= 0 && Hour < 24 && Minute >= 0 && Minute < 60 {
+			return understand.two(Hour) + ":" + understand.two(Minute)
+		}
+	}
+	return ""
+}
+
+str understand.two int N {
+	return N < 10 ? "0" + N.text : N.text
+}
+
+// a length of time said ("10 minutes", "an hour and a half", "half an
+// hour", "90 seconds"): in seconds, or -1
+int understand.seconds_in const list str &Words {
+	if understand.has(Words, "half") && understand.has(Words, "hour") && !understand.has(Words, "and") {
+		return 1800
+	}
+	int Total = 0
+	bool Any = false
+	for long I = 0; I + 1 < Words.length; I++ {
+		int N = understand.number_word Words[I]
+		if N < 0 {
+			continue
+		}
+		str U = Words[I + 1].copy
+		int Each = 0
+		if U.starts_with "sec" {
+			Each = 1
+		} else if U.starts_with "min" {
+			Each = 60
+		} else if U.starts_with("hour") || U == "hr" || U == "hrs" {
+			Each = 3600
+		}
+		if Each > 0 {
+			Total += N * Each
+			Any = true
+			// and a half
+			if I + 4 < Words.length && Words[I + 2] == "and" && Words[I + 3] == "a" && Words[I + 4] == "half" {
+				Total += Each / 2
+			}
+		}
+	}
+	// a "5 minute timer"
+	if !Any {
+		for long I = 0; I + 1 < Words.length; I++ {
+			int N = understand.number_word Words[I]
+			if N > 0 && Words[I + 1].length > 0 {
+				str U = Words[I + 1].copy
+				if U == "minute" || U == "min" {
+					return N * 60
+				}
+			}
+		}
+		return -1
+	}
+	return Total
+}
+
+// "an hour before", "10 minutes before" (a reminder's): minutes, or -1
+int understand.before_in const list str &Words {
+	long At = understand.find Words, "before", 0
+	if At < 0 {
+		return -1
+	}
+	list str Part
+	for long I = At - 4 < 0 ? 0 : At - 4; I < At; I++ {
+		Part.add Words[I].copy
+	}
+	int S = understand.seconds_in Part
+	return S < 0 ? -1 : S / 60
+}
+
+// ---- what's asked
+
+deed understand.said const str &Said, date Today {
+	list str W = understand.words_of Said
+	deed D = {.Minutes = -1}
+	if W.length == 0 {
+		D.Kind = "unknown"
+		return D
+	}
+	str All = understand.join W, 0, W.length
+	str First = W[0].copy
+
+	// thanks, and help
+	if First == "thanks" || First == "thank" || All == "cheers" {
+		D.Kind = "thanks"
+		return D
+	}
+	if All.contains("what can you do") || All == "help" || All.starts_with("what do you do") {
+		D.Kind = "help"
+		return D
+	}
+
+	// putting something into Latin
+	if (All.contains("in latin") || All.contains("into latin")) && (All.contains("say") || All.contains("translate") || All.contains("what is") || All.contains("what's")) {
+		D.Kind = "latin"
+		str Phrase = Said.copy
+		long Q = Phrase.find "\""
+		if Q >= 0 {
+			long End = Phrase[Q + 1 to].find "\""
+			Phrase = End > 0 ? Phrase[Q + 1 to Q + End] : Phrase[Q + 1 to]
+		} else {
+			list str Cut = {"how do you say ", "how would you say ", "translate ", "what is ", "what's ", "say "}
+			for C in Cut {
+				str P = understand.said_part Phrase, C
+				if P.length > 0 {
+					Phrase = P.copy
+					break
+				}
+			}
+			long In = Phrase.lower.find " in latin"
+			if In < 0 {
+				In = Phrase.lower.find " into latin"
+			}
+			if In > 0 {
+				Phrase = Phrase[0 to In - 1]
+			}
+		}
+		D.Words = Phrase.trim
+		return D
+	}
+
+	// the time, and the date
+	if All.contains("what time is it") || All.contains("what's the time") || All == "time" || All.contains("the time now") {
+		D.Kind = "time"
+		return D
+	}
+	if All.contains("what's the date") || All.contains("what is the date") || All.contains("what day is it") || All.contains("today's date") {
+		D.Kind = "date"
+		return D
+	}
+
+	// timers
+	if understand.has(W, "timer") || ((First == "time" || First == "count") && understand.seconds_in(W) > 0) {
+		if understand.has(W, "cancel") || understand.has(W, "stop") || understand.has(W, "delete") {
+			D.Kind = "timer"
+			D.Way = "off"
+			return D
+		}
+		D.Kind = "timer"
+		D.Minutes = understand.seconds_in W
+		return D
+	}
+
+	// alarms: "wake me up at 7", "set an alarm for 6:30"
+	if understand.has(W, "alarm") || (First == "wake" && understand.has(W, "me")) {
+		D.Kind = "alarm"
+		D.Time = understand.time_in W, true
+		D.Day = understand.day_in W, Today
+		return D
+	}
+
+	// what's on: today, tomorrow, Thursday
+	if All.starts_with("what's on") || All.starts_with("what is on") || All.contains("what do i have") || All.contains("what have i got") || All.contains("my day") || All.contains("my calendar") && !understand.has(W, "add") && !understand.has(W, "put") {
+		D.Kind = "agenda"
+		D.Day = understand.day_in W, Today
+		if D.Day.length == 0 {
+			D.Day = understand.day_text Today
+		}
+		return D
+	}
+
+	// events: "put guitar with Sam on Thursday at four", "add dentist
+	// tomorrow at 9", "remind me to call Mum at 6"
+	if First == "put" || First == "add" || First == "schedule" || First == "book" || (First == "remind" && understand.has(W, "me")) {
+		D.Kind = "event"
+		D.Day = understand.day_in W, Today
+		D.Time = understand.time_in W, false
+		D.Minutes = understand.before_in W
+		// "remind me in 20 minutes to ..."
+		bool Remind = First == "remind"
+		if Remind && understand.has(W, "in") && D.Time.length == 0 {
+			D.Kind = "timer"
+			D.Minutes = understand.seconds_in W
+			// (what to be reminded of: after "to", or "about")
+			str Of = understand.said_part Said, " to "
+			if Of.length == 0 {
+				Of = understand.said_part Said, " about "
+			}
+			D.Words = understand.sentence understand.bare(Of)
+			return D
+		}
+		if Remind && D.Minutes < 0 {
+			D.Minutes = 0
+		}
+		D.Words = understand.title_of Said, Remind
+		D.DaySaid = D.Day.length > 0
+		if D.Day.length == 0 {
+			D.Day = understand.day_text Today
+		}
+		return D
+	}
+
+	// texts: "text Sam I'm running late", "send a text to Sam saying ...",
+	// "message Sam that ..."
+	if First == "text" || First == "message" || First == "sms" || (First == "send" && (understand.has(W, "text") || understand.has(W, "message"))) || (First == "tell" && W.length > 2) {
+		D.Kind = "text"
+		long To = First == "send" ? understand.find(W, "to", 0) : 0
+		if To < 0 {
+			D.Kind = "unknown"
+			return D
+		}
+		D.Who = Said.trim.split(" ")[understand.said_index(Said, W[To + 1])].copy
+		D.Who = understand.word_case D.Who
+		// the words: after "saying" or "that", else after the name
+		str Rest = understand.after_word Said, W[To + 1]
+		str Low = Rest.lower
+		list str Leads = {"saying ", "that ", "to say ", ": "}
+		for Lead in Leads {
+			if Low.starts_with Lead {
+				Rest = Rest[Lead.length to]
+				break
+			}
+		}
+		D.Words = understand.sentence Rest.trim
+		return D
+	}
+
+	// calls: "call Sam", "ring Mum", "phone the office"
+	if First == "call" || First == "ring" || First == "phone" || First == "dial" {
+		D.Kind = "call"
+		D.Who = understand.after_word(Said, W[0]).trim
+		return D
+	}
+
+	// the torch
+	if understand.has(W, "torch") || understand.has(W, "flashlight") {
+		D.Kind = "torch"
+		D.Way = understand.has(W, "off") ? "off" : "on"
+		return D
+	}
+
+	// the volume, the brightness
+	if understand.has(W, "volume") || understand.has(W, "louder") || understand.has(W, "quieter") || understand.has(W, "softer") || First == "mute" || First == "unmute" {
+		D.Kind = "volume"
+		D.Way = understand.way_of W
+		D.Level = understand.level_in W
+		if First == "mute" || First == "unmute" {
+			D.Way = First.copy
+		}
+		return D
+	}
+	if understand.has(W, "brightness") || understand.has(W, "brighter") || understand.has(W, "dimmer") || understand.has(W, "darker") {
+		D.Kind = "brightness"
+		D.Way = understand.way_of W
+		D.Level = understand.level_in W
+		return D
+	}
+
+	// a phone's settings: Wi-Fi, Bluetooth...
+	if (understand.has(W, "wifi") || understand.has(W, "wi-fi") || understand.has(W, "bluetooth") || understand.has(W, "battery") || understand.has(W, "settings")) && (First == "open" || First == "show" || First == "go" || First == "turn" || First == "switch") {
+		D.Kind = "settings"
+		D.Words = understand.has(W, "bluetooth") ? "bluetooth" : (understand.has(W, "battery") ? "battery" : (understand.has(W, "settings") && !understand.has(W, "wifi") && !understand.has(W, "wi-fi") ? "settings" : "wifi"))
+		return D
+	}
+
+	// apps: "open CabDrum", "launch the browser", "start CabTune"
+	if First == "open" || First == "launch" || First == "start" || First == "run" || First == "show" {
+		D.Kind = "open"
+		str Name = understand.after_word(Said, W[0]).trim
+		if Name.lower.starts_with "the " {
+			Name = Name[4 to]
+		}
+		if Name.lower.ends_with " app" {
+			Name = Name[0 to Name.length - 5]
+		}
+		D.Words = Name.trim
+		return D
+	}
+
+	D.Kind = "unknown"
+	return D
+}
+
+// what's said after a word (its first time), in its own case
+str understand.after_word const str &Said, const str &Word {
+	list str Parts = Said.trim.split " "
+	for I in Parts.length {
+		if understand.bare(Parts[I]).lower == Word {
+			str Out
+			for long J = (long)I + 1; J < Parts.length; J++ {
+				if Out.length > 0 {
+					Out += " "
+				}
+				Out += Parts[J]
+			}
+			return Out
+		}
+	}
+	return ""
+}
+
+long understand.said_index const str &Said, const str &Word {
+	list str Parts = Said.trim.split " "
+	for I in Parts.length {
+		if understand.bare(Parts[I]).lower == Word {
+			return (long)I
+		}
+	}
+	return 0
+}
+
+str understand.bare const str &W {
+	str Out
+	for I in W.length {
+		char Ch = W[I]
+		if Ch != '?' && Ch != '!' && Ch != ',' && Ch != '.' && Ch != '"' {
+			Out += W[I to I]
+		}
+	}
+	return Out
+}
+
+// a name as it's written: "sam" is "Sam"
+str understand.word_case const str &W {
+	str B = understand.bare W
+	if B.length == 0 {
+		return ""
+	}
+	return B[0 to 0].upper + B[1 to]
+}
+
+// a text's words: a capital to begin with
+str understand.sentence const str &Words {
+	if Words.length == 0 {
+		return ""
+	}
+	return Words[0 to 0].upper + Words[1 to]
+}
+
+str understand.way_of const list str &W {
+	if understand.has(W, "up") || understand.has(W, "louder") || understand.has(W, "brighter") || understand.has(W, "increase") {
+		return "up"
+	}
+	if understand.has(W, "down") || understand.has(W, "quieter") || understand.has(W, "softer") || understand.has(W, "dimmer") || understand.has(W, "darker") || understand.has(W, "decrease") {
+		return "down"
+	}
+	if understand.has W, "mute" {
+		return "mute"
+	}
+	return "to"
+}
+
+int understand.level_in const list str &W {
+	for long I = 0; I < W.length; I++ {
+		str X = W[I].replace "%", ""
+		int N = understand.number_word X
+		if N >= 0 && N <= 100 && (I > 0 && (W[I - 1] == "to" || W[I - 1] == "at")) {
+			return N
+		}
+	}
+	if understand.has(W, "max") || understand.has(W, "maximum") || understand.has(W, "full") {
+		return 100
+	}
+	if understand.has W, "half" {
+		return 50
+	}
+	return -1
+}
+
+// an event's title, from what's said: its words without the asking and
+// the when ("put guitar with Sam on Thursday at four" is "Guitar with Sam")
+str understand.title_of const str &Said, bool Remind {
+	list str Parts = Said.trim.split " "
+	list str Keep
+	long From = 1
+	if Remind {
+		// remind me (to) ...
+		From = 2
+		if Parts.length > 2 && understand.bare(Parts[2]).lower == "to" {
+			From = 3
+		}
+		if Parts.length > 2 && understand.bare(Parts[2]).lower == "about" {
+			From = 3
+		}
+	}
+	list str Stops = {"on", "at", "today", "tomorrow", "tonight", "next", "this", "and", "in", "for", "from", "to"}
+	list str Days = {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
+	for long I = From; I < Parts.length; I++ {
+		str L = understand.bare(Parts[I]).lower
+		bool When = understand.within(Days, L) || L == "today" || L == "tomorrow" || L == "tonight"
+		bool Before = understand.within(Stops, L) && I + 1 < Parts.length && (understand.within(Days, understand.bare(Parts[I + 1]).lower) || understand.number_word(understand.bare(Parts[I + 1]).lower.replace("am", "").replace("pm", "")) >= 0 || understand.bare(Parts[I + 1]).lower == "the" || understand.bare(Parts[I + 1]).lower == "noon" || understand.bare(Parts[I + 1]).lower == "half" || understand.bare(Parts[I + 1]).lower == "quarter" || understand.bare(Parts[I + 1]).lower == "remind" || understand.bare(Parts[I + 1]).lower == "tomorrow" || understand.bare(Parts[I + 1]).lower == "today")
+		if When || Before || (L == "and" && I + 1 < Parts.length && understand.bare(Parts[I + 1]).lower == "remind") {
+			break
+		}
+		if L == "to" && I == From && !Remind {
+			continue
+		}
+		Keep.add understand.bare(Parts[I])
+	}
+	// "... to my calendar" / "... in my diary" at the end, left off
+	while Keep.length > 1 && (Keep[Keep.length - 1].lower == "calendar" || Keep[Keep.length - 1].lower == "diary" || Keep[Keep.length - 1].lower == "my" || Keep[Keep.length - 1].lower == "to") {
+		long Last = Keep.length - 1
+		Keep.remove_at Last
+	}
+	str T = understand.join Keep, 0, Keep.length
+	return understand.sentence T
+}
