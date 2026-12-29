@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=CabAsk
+GenericName=Assistant
+Comment=Ask by speaking or typing: the time, timers, your calendar, texts, calls and apps
+Exec=cabask
+Icon=cabask
+Terminal=false
+Categories=Utility;
+StartupWMClass=cabask

@@ -1,0 +1,62 @@
+// CabAsk's parts: what's asked, made out offline
+use dates
+use local ../src/understand
+
+void show const str &Said {
+	date Today = dates.make 2026, 12, 29
+	deed D = understand.said Said, Today
+	str Out = D.Kind.copy
+	if D.Who.length > 0 {
+		Out += " who=" + D.Who
+	}
+	if D.Words.length > 0 {
+		Out += " words=" + D.Words
+	}
+	if D.Day.length > 0 {
+		Out += " day=" + D.Day
+	}
+	if D.Time.length > 0 {
+		Out += " time=" + D.Time
+	}
+	if D.Minutes >= 0 {
+		Out += " minutes=" + D.Minutes.text
+	}
+	if D.Way.length > 0 {
+		Out += " way=" + D.Way
+	}
+	if D.Level >= 0 {
+		Out += " level=" + D.Level.text
+	}
+	println Said + " -> " + Out
+}
+
+void main {
+	show "What time is it?"
+	show "what's the date"
+	show "Set a timer for 10 minutes"
+	show "timer an hour and a half"
+	show "5 minute timer"
+	show "cancel the timer"
+	show "Wake me up at 7"
+	show "set an alarm for 6:30 tomorrow"
+	show "Put guitar with Sam on Thursday at four, and remind me an hour before"
+	show "Add dentist tomorrow at 9am"
+	show "remind me to call Mum at half past six"
+	show "remind me in 20 minutes to take the bread out"
+	show "What's on tomorrow?"
+	show "what do I have on Friday"
+	show "Text Sam I'm running ten minutes late"
+	show "send a text to Mum saying see you soon"
+	show "Please call Sam"
+	show "open CabDrum"
+	show "turn the volume up"
+	show "set the volume to 40"
+	show "mute"
+	show "torch on"
+	show "brightness down"
+	show "open wifi settings"
+	show "How do you say see you Thursday in Latin?"
+	show "what can you do"
+	show "thanks"
+	show "who won the cricket"
+}

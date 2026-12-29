@@ -1,0 +1,1359 @@
+// cabask.cby -- CabAsk: a digital assistant, in Cabby, on the phone and
+// the computer, in the suite's look.
+//
+// Ask by speaking (a phone's own speech recognizer, or Whisper on a
+// computer) or by typing. What's asked is made out on the phone or computer
+// itself, with nothing sent anywhere (understand.cby): the time, timers and
+// alarms, your calendar (CabLife's), texts and calls (the phone's, or on a
+// computer the phone linked to it), opening apps, the volume, brightness and
+// torch, the phone's settings. Gemini, switched on in the settings, answers
+// what the offline brain doesn't know (brain.cby). Anything that sends or
+// calls is shown first, and waits for Send or Call.
+//
+// On a phone, its answers are said aloud (the settings turn it off), and it
+// can be the phone's digital assistant app, opened by holding Home.
+//
+//	Enter           asked (Shift+Enter: a new line)
+//	Escape          the settings or the typing closed
+//	Ctrl+Space      speak (on a computer: recording until it's pressed again)
+//
+// Its settings are kept (settings "cabask"): the brain, Gemini's key (in the
+// keyring, or a file of yours alone), saying answers aloud.
+
+use gui
+use sound
+use speech
+use settings
+use directories
+use files
+use shell
+use math
+use time
+use dates
+use json
+use secrets
+use desktop
+use calls
+use messages
+use volume
+use brightness
+use threads
+use look
+use local understand
+use local brain
+use local events
+
+const double TOP_H = 64.0        // the top card
+const str STOP_RED = "#d20f39"
+const str MIC = "M9 3h6v11H9z M5 11a7 7 0 0 0 14 0 M12 18v3"
+
+struct zone {
+	double X
+	double Y
+	double W
+	double H
+	str What
+	int N
+}
+
+// a line of the conversation: yours, or CabAsk's, with a card under it
+struct line {
+	bool Mine
+	str Words
+	str Card         // "", "event", "timer", "confirm", "list", "cabtalk", "problem"
+	str Title
+	str Detail
+	str Kind         // a confirm's: "text" or "call"
+	str Number       // whose
+	str Message      // a text's words
+	str State        // a confirm's: "" (waiting), "sent", "called", "cancelled", "failed"
+	long Ends        // a timer's: when it rings (seconds since 1970; 0 cancelled, -1 rung here)
+	bool Kept        // a timer's alarm kept (rung though CabAsk's closed)
+	str Id           // a timer's alarm
+}
+
+// what was said into the microphone (a recording), heard by Whisper
+object hearer : threads.worker {
+	str Path
+	str Heard
+	void work {
+		speech.listener L
+		L.set_language "en"
+		L.set_quick true
+		Heard = L.hear(Path).trim
+	}
+}
+
+// an answer said aloud (a phone's own voice)
+object sayer : threads.worker {
+	str Text
+	void work {
+		speech.say Text
+	}
+}
+
+object asker : gui.window {
+	gui.canvas C
+	list zone Zones
+	list line Lines
+	bool Tells                   // $CABASK_TELL: what it does, printed (for its tests)
+	bool ShowZones               // $CABASK_ZONES: where what can be tapped is, printed as it's drawn (for its tests)
+	bool Phone
+	double S = 1.0
+	double Scroll                // how far up the conversation's been moved
+	double MostScroll
+	bool SettingsOpen
+
+	look.text_box Writing        // what you're typing
+	look.text_box Field          // Gemini's key, being typed
+	bool Typing
+	bool EditingKey
+
+	str Backend = "offline"      // or "gemini"
+	bool SpeakAloud = true
+	thinker Brain
+	bool Thinking
+	sayer Voice
+	bool Speaking
+
+	bool Listening               // a phone's recognizer listening
+	bool Recording               // a computer's microphone recording, for Whisper
+	sound.recording Mic
+	hearer Ears
+	bool Hearing                 // Whisper at work
+	str Partial                  // what's been heard so far
+
+	void build {
+		set_title "CabAsk"
+		set_size 440, 760
+		set_background "transparent"
+		if !look.cards {
+			set_margin 0
+		}
+		Phone = gui.one_window
+		Tells = shell.has "CABASK_TELL"
+		ShowZones = shell.has "CABASK_ZONES"
+		Backend = settings.get "cabask", "brain", "offline"
+		if Backend != "gemini" {
+			Backend = "offline"
+		}
+		SpeakAloud = settings.yes "cabask", "speak", true
+		Writing.Size = 17.0
+		Field.Size = 15.0
+		Field.Secret = true
+		C = add_canvas 0, 0
+		C.on_draw draw
+		C.on_click clicked
+		C.on_pan panned
+		C.on_wheel wheeled
+		C.set_description "CabAsk"
+		on_key keyed
+		if !Phone {
+			on_text typed_text_in
+		}
+		Brain.on_done thought
+		Ears.on_done heard
+		Voice.on_done said
+		every time.milliseconds(200), tick
+		answer "Hello. Ask me something, or tap the microphone.", "", ""
+		// (a phone: listening at once, as an assistant's opened to be spoken to)
+		if Phone && speech.can_hear_live {
+			listen
+		}
+	}
+
+	// ---- keeping things
+
+	str folder {
+		str F = directories.save_folder "cabask"
+		directories.make F
+		return F
+	}
+
+	// Gemini's key: the keyring's, or a file of yours alone (CabTalk's, if
+	// CabAsk has none of its own: the same key does for both)
+	str gemini_key {
+		if secrets.can_use_keyring {
+			str K = secrets.from_keyring "cabask", "gemini"
+			if K.length > 0 {
+				return K
+			}
+		}
+		str Path = folder + "/gemini-key"
+		if files.exists Path {
+			return files.read(Path).trim
+		}
+		if secrets.can_use_keyring {
+			str T = secrets.from_keyring "cabtalk", "gemini"
+			if T.length > 0 {
+				return T
+			}
+		}
+		str Talk = directories.save_folder("cabtalk") + "/gemini-key"
+		return files.exists(Talk) ? files.read(Talk).trim : ""
+	}
+
+	void keep_gemini_key const str &Key {
+		bool Kept = secrets.can_use_keyring && secrets.keep_in_keyring("cabask", "gemini", Key)
+		str Path = folder + "/gemini-key"
+		if Kept {
+			if files.exists Path {
+				files.delete Path
+			}
+			return
+		}
+		files.write Path, Key
+		shell.run "chmod 600 '" + Path + "'"
+	}
+
+	// ---- asking
+
+	date today {
+		// ($CABASK_TODAY: another day, for the tests)
+		if shell.has "CABASK_TODAY" {
+			return dates.read shell.get("CABASK_TODAY"), "yyyy-mm-dd"
+		}
+		return dates.today
+	}
+
+	int minutes_now {
+		if shell.has "CABASK_NOW" {
+			return events.minutes shell.get("CABASK_NOW")
+		}
+		time_of_day T = dates.time_now
+		return (int)(T.hour * 60 + T.minute)
+	}
+
+	void asked const str &Said {
+		str Words = Said.trim
+		if Words.length == 0 {
+			return
+		}
+		Lines.add line{.Mine = true, .Words = Words.copy}
+		Scroll = 0.0
+		tell "asked: " + Words
+		deed D = understand.said Words, today
+		if D.Kind == "unknown" && Backend == "gemini" {
+			think Words
+			return
+		}
+		act D
+	}
+
+	void think const str &Said {
+		json Turns = json.list
+		// (the last few lines, for what "it" and "that" mean)
+		long From = Lines.length > 8 ? Lines.length - 8 : 0
+		for long I = From; I < Lines.length; I++ {
+			if Lines[I].Words.length == 0 {
+				continue
+			}
+			json T = json.lookup
+			T["role"] = Lines[I].Mine ? "user" : "model"
+			T["text"] = Lines[I].Words.copy
+			Turns.add T
+		}
+		Brain.Key = gemini_key
+		Brain.Turns = Turns
+		Brain.Instructions = brain.instructions today.format("dddd d mmmm yyyy"), events.time_text(minutes_now)
+		Brain.LogPath = folder + "/gemini.log"
+		Thinking = true
+		tell "thinking"
+		Brain.start
+		C.redraw
+	}
+
+	void thought {
+		Thinking = false
+		if !Brain.Ok {
+			str Why = Brain.Problem.copy
+			answer Why, "problem", ""
+			return
+		}
+		deed D = brain.deed_of Brain.Answer
+		tell "gemini: " + D.Kind
+		act D
+	}
+
+	// ---- doing what's asked
+
+	void act deed &D {
+		str K = D.Kind.copy
+		if K == "time" {
+			int M = minutes_now
+			answer D.Say.length > 0 ? D.Say : "It's " + clock_words(M) + ".", "", ""
+		} else if K == "date" {
+			answer D.Say.length > 0 ? D.Say : "It's " + today.format("dddd d mmmm yyyy") + ".", "", ""
+		} else if K == "timer" {
+			start_timer D
+		} else if K == "alarm" {
+			set_alarm D
+		} else if K == "event" {
+			add_event D
+		} else if K == "agenda" {
+			agenda D
+		} else if K == "text" || K == "call" {
+			confirm D
+		} else if K == "open" {
+			open_app D
+		} else if K == "volume" || K == "brightness" {
+			turn D
+		} else if K == "torch" {
+			bool On = D.Way != "off"
+			bool Done = desktop.set_torch On
+			answer Done ? "The torch is " + (On ? "on." : "off.") : "There's no torch to turn " + (On ? "on" : "off") + " here.", "", ""
+		} else if K == "settings" {
+			bool Shown = desktop.open_system D.Words
+			answer Shown ? "Here are the " + (D.Words == "wifi" ? "Wi-Fi" : D.Words) + " settings." : "I can only open the phone's settings on a phone.", "", ""
+		} else if K == "latin" {
+			latin D
+		} else if K == "help" {
+			answer "I can tell you the time, set timers and alarms, add to your calendar and say what's on, text and call people (asking you first), open apps, and change the volume, brightness and torch. With Gemini on, I can answer questions too.", "", ""
+		} else if K == "thanks" {
+			answer "You're welcome.", "", ""
+		} else if D.Say.length > 0 {
+			answer D.Say, "", ""
+		} else {
+			answer "I don't know that one offline. Switch Gemini on in the settings, and I can answer questions like that.", "", ""
+		}
+	}
+
+	// "4:05 pm"
+	str clock_words int M {
+		int H = M / 60
+		int Mi = M % 60
+		str Half = H < 12 ? "am" : "pm"
+		int H12 = H % 12 == 0 ? 12 : H % 12
+		return H12.text + ":" + (Mi < 10 ? "0" + Mi.text : Mi.text) + " " + Half
+	}
+
+	str day_words const str &Day {
+		date D = events.day Day
+		long Diff = D - today
+		if Diff == 0 {
+			return "today"
+		}
+		if Diff == 1 {
+			return "tomorrow"
+		}
+		if Diff > 1 && Diff < 7 {
+			return "on " + D.format("dddd")
+		}
+		return "on " + D.format("dddd d mmmm")
+	}
+
+	long seconds_now {
+		return (long)time.now / 1000000000
+	}
+
+	void start_timer deed &D {
+		if D.Way == "off" {
+			int Stopped = 0
+			for I in Lines.length {
+				if Lines[I].Card == "timer" && Lines[I].Ends > 0 {
+					desktop.cancel_alarm Lines[I].Id
+					Lines[I].Ends = 0
+					Stopped++
+				}
+			}
+			answer Stopped > 0 ? "Timer cancelled." : "There's no timer going.", "", ""
+			return
+		}
+		if D.Minutes <= 0 {
+			answer "How long for? Say something like \"a timer for 10 minutes\".", "", ""
+			return
+		}
+		int Secs = D.Minutes
+		str Id = "cabask-timer-" + seconds_now.text
+		str Title = D.Words.length > 0 ? D.Words.copy : "Timer"
+		long Ends = seconds_now + (long)Secs
+		bool Set = desktop.set_alarm Id, Ends, Title
+		str Long = length_words Secs
+		line L = {.Words = (D.Words.length > 0 ? "I'll remind you in " + Long + "." : "Timer set for " + Long + "."), .Card = "timer", .Title = Title.copy, .Ends = Ends, .Id = Id.copy, .Kept = Set}
+		add_answer L
+		tell "timer " + Secs.text + (Set ? " set" : " (no alarm)")
+	}
+
+	// 90 seconds: "1 minute 30 seconds"; 600: "10 minutes"
+	str length_words int Secs {
+		int H = Secs / 3600
+		int M = (Secs % 3600) / 60
+		int Sec = Secs % 60
+		str Out
+		if H > 0 {
+			Out += H == 1 ? "an hour" : H.text + " hours"
+		}
+		if M > 0 {
+			Out += (Out.length > 0 ? " " : "") + (M == 1 ? "a minute" : M.text + " minutes")
+		}
+		if Sec > 0 {
+			Out += (Out.length > 0 ? " " : "") + Sec.text + (Sec == 1 ? " second" : " seconds")
+		}
+		return Out
+	}
+
+	void set_alarm deed &D {
+		if D.Time.length == 0 {
+			answer "What time? Say something like \"wake me up at 7\".", "", ""
+			return
+		}
+		int M = events.minutes D.Time
+		str Day = D.Day.length > 0 ? D.Day.copy : events.day_text(today)
+		// (a time gone already today: tomorrow's)
+		if D.Day.length == 0 && M <= minutes_now {
+			Day = events.day_text today + 1
+		}
+		long At = at_seconds Day, M
+		bool Set = desktop.set_alarm "cabask-alarm-" + Day + "-" + D.Time, At, "Alarm"
+		answer Set ? "Alarm set for " + clock_words(M) + " " + day_words(Day) + "." : "I couldn't set the alarm.", "event", ""
+		Lines[Lines.length - 1].Title = "Alarm"
+		Lines[Lines.length - 1].Detail = clock_words(M) + ", " + day_words(Day)
+		tell "alarm " + Day + " " + D.Time
+	}
+
+	// a day and minutes into it, here, as seconds since 1970
+	long at_seconds const str &Day, int Minutes {
+		date D = events.day Day
+		date_time T = D.at dates.time(Minutes / 60, Minutes % 60)
+		return (long)T.moment / 1000000000
+	}
+
+	void add_event deed &D {
+		if D.Words.length == 0 {
+			answer "What should I call it?", "", ""
+			return
+		}
+		str Day = D.Day.length > 0 ? D.Day.copy : events.day_text(today)
+		// (a reminder for a time that's gone today: tomorrow's)
+		if !D.DaySaid && D.Time.length > 0 && Day == events.day_text(today) && events.minutes(D.Time) <= minutes_now {
+			Day = events.day_text today + 1
+		}
+		str When = D.Time.length > 0 ? clock_words(events.minutes(D.Time)) + " " + day_words(Day) : day_words(Day)
+		str Remind = D.Minutes > 0 ? ", reminding you " + length_words(D.Minutes * 60) + " before" : (D.Minutes == 0 ? ", with a reminder as it starts" : "")
+		// (on a phone, CabLife's calendar is its own, which CabAsk can't reach
+		// yet: an alarm, to remind you, instead)
+		if Phone {
+			long At = D.Time.length > 0 ? at_seconds(Day, events.minutes(D.Time) - (D.Minutes > 0 ? D.Minutes : 0)) : at_seconds(Day, 9 * 60)
+			desktop.set_alarm "cabask-event-" + seconds_now.text, At, D.Words
+			answer "I can't reach CabLife's calendar on the phone yet, so I've set a reminder for " + D.Words + " " + When + ".", "event", ""
+		} else {
+			list event All = events.load
+			event E
+			E.Id = events.new_id
+			E.Title = D.Words.copy
+			E.Day = Day.copy
+			E.Calendar = "Personal"
+			if D.Time.length > 0 {
+				E.Starts = D.Time.copy
+				E.Ends = events.time_text events.minutes(D.Time) + 60
+			}
+			E.Remind = D.Minutes
+			E.Changed = events.now_seconds
+			All.add E
+			events.save All
+			answer "Done. " + D.Words + " is in CabLife, " + When + Remind + ".", "event", ""
+		}
+		Lines[Lines.length - 1].Title = D.Words.copy
+		Lines[Lines.length - 1].Detail = When + (D.Minutes > 0 ? " · reminder " + length_words(D.Minutes * 60) + " before" : "")
+		tell "event " + D.Words + " " + Day + " " + D.Time + " remind " + D.Minutes.text
+	}
+
+	void agenda deed &D {
+		str Day = D.Day.length > 0 ? D.Day.copy : events.day_text(today)
+		list event All = events.load
+		list calendar None
+		list happening On = events.on_day All, None, events.day(Day)
+		if On.length == 0 {
+			answer Phone ? "I can't see CabLife's calendar on the phone yet." : "Nothing's on " + day_words(Day) + ".", "", ""
+			tell "agenda " + Day + " 0"
+			return
+		}
+		str Said = On.length == 1 ? "One thing " + day_words(Day) + ": " : On.length.text + " things " + day_words(Day) + ": "
+		str Listed
+		for I in On.length {
+			event E = All[On[I].Event].copy
+			str When = On[I].From >= 0 ? clock_words(On[I].From) + " " : "All day: "
+			Listed += (Listed.length > 0 ? "\n" : "") + When + E.Title
+			if I < 3 {
+				Said += (I > 0 ? (I == On.length - 1 ? " and " : ", ") : "") + E.Title + (On[I].From >= 0 ? " at " + clock_words(On[I].From) : "")
+			}
+		}
+		answer Said + ".", "list", ""
+		Lines[Lines.length - 1].Detail = Listed.copy
+		tell "agenda " + Day + " " + On.length.text
+	}
+
+	// a contact, by the name said: their number ("" if there's none)
+	str number_of const str &Who, str &Name {
+		str W = Who.lower.trim
+		if W.length == 0 {
+			return ""
+		}
+		// (a number said as it is)
+		str Digits = W.replace(" ", "").replace "-", ""
+		if Digits.length >= 3 && (Digits.is_number || Digits.starts_with("+")) {
+			Name = Who.copy
+			return Digits
+		}
+		list calls.contact All = calls.contacts
+		// the whole name, then the first name, then the start of one
+		for Pass in 3 {
+			for P in All {
+				str N = P.Name.lower
+				list str Parts = N.split " "
+				bool Match = Pass == 0 ? N == W : (Pass == 1 ? Parts[0] == W : N.starts_with(W))
+				if Match && P.Number.length > 0 {
+					Name = P.Name.copy
+					return P.Number.copy
+				}
+			}
+		}
+		return ""
+	}
+
+	void confirm deed &D {
+		str Name = ""
+		str Number = number_of D.Who, Name
+		if Number.length == 0 {
+			answer D.Who.length > 0 ? "I couldn't find " + D.Who + " in your contacts." : "Who to? Say a name from your contacts.", "", ""
+			tell "no contact " + D.Who
+			return
+		}
+		if D.Kind == "text" && D.Words.length == 0 {
+			answer "What should the text say?", "", ""
+			return
+		}
+		line L = {.Words = D.Kind == "text" ? "Send this to " + Name + "?" : "Call " + Name + "?", .Card = "confirm", .Kind = D.Kind.copy, .Number = Number.copy, .Title = Name.copy, .Message = D.Words.copy}
+		add_answer L
+		tell "confirm " + D.Kind + " " + Name + " " + Number + (D.Kind == "text" ? ": " + D.Words : "")
+	}
+
+	void confirmed int N, bool Yes {
+		if N < 0 || N >= Lines.length || Lines[N].State.length > 0 {
+			return
+		}
+		if !Yes {
+			Lines[N].State = "cancelled"
+			tell "cancelled"
+			return
+		}
+		bool Done = false
+		if Lines[N].Kind == "text" {
+			Done = messages.send Lines[N].Number, Lines[N].Message
+			Lines[N].State = Done ? "sent" : "failed"
+		} else {
+			Done = calls.place Lines[N].Number
+			Lines[N].State = Done ? "called" : "failed"
+		}
+		tell Lines[N].State + " " + Lines[N].Number
+		if !Done {
+			answer Phone ? "That didn't work: check CabAsk may send texts and make calls." : "That didn't work: is your phone linked (CabMessage's Link to a computer)?", "problem", ""
+		}
+	}
+
+	void open_app deed &D {
+		str Want = D.Words.lower.replace " ", ""
+		if Want.length == 0 {
+			answer "Which app?", "", ""
+			return
+		}
+		list desktop.app Apps = desktop.apps
+		for Pass in 2 {
+			for A in Apps {
+				str N = A.Name.lower.replace " ", ""
+				bool Match = Pass == 0 ? N == Want : N.starts_with(Want) || N.contains(Want)
+				if Match {
+					bool Opened = desktop.launch A.Id
+					answer Opened ? "Opening " + A.Name + "." : "I couldn't open " + A.Name + ".", "", ""
+					tell "open " + A.Name + " " + Opened.text
+					return
+				}
+			}
+		}
+		answer "I couldn't find an app called " + D.Words + ".", "", ""
+		tell "no app " + D.Words
+	}
+
+	void turn deed &D {
+		bool Volume = D.Kind == "volume"
+		str Way = D.Way.copy
+		bool Done = false
+		if Volume {
+			if Way == "mute" {
+				Done = volume.mute
+			} else if Way == "unmute" {
+				Done = volume.unmute
+			} else if Way == "up" {
+				Done = volume.up 10
+			} else if Way == "down" {
+				Done = volume.down 10
+			} else if D.Level >= 0 {
+				Done = volume.set D.Level
+			}
+		} else {
+			if Way == "up" {
+				Done = brightness.up 10
+			} else if Way == "down" {
+				Done = brightness.down 10
+			} else if D.Level >= 0 {
+				Done = brightness.set D.Level
+			}
+		}
+		str What = Volume ? "volume" : "brightness"
+		int Now = Volume ? volume.level : brightness.level
+		if !Done {
+			answer "I couldn't change the " + What + " here.", "", ""
+		} else if Way == "mute" || Way == "unmute" {
+			answer Way == "mute" ? "Muted." : "Sound's back on.", "", ""
+		} else {
+			answer "The " + What + "'s " + (Now >= 0 ? "at " + Now.text + "%." : "changed."), "", ""
+		}
+		tell What + " " + Way + " " + Done.text
+	}
+
+	void latin deed &D {
+		if D.Say.length > 0 {
+			answer D.Say, "", ""
+			return
+		}
+		if Backend == "gemini" {
+			// (the offline brain caught it: Gemini's asked instead)
+			think "How do you say \"" + D.Words + "\" in Latin?"
+			return
+		}
+		answer "I can't put things into Latin offline. CabTalk can, or switch Gemini on in the settings.", "cabtalk", ""
+	}
+
+	// ---- answers
+
+	void answer const str &Words, const str &Card, const str &Title {
+		line L = {.Words = Words.copy, .Card = Card.copy, .Title = Title.copy}
+		add_answer L
+	}
+
+	void add_answer line &L {
+		Lines.add L.copy
+		Scroll = 0.0
+		tell "answer: " + L.Words
+		if Phone && SpeakAloud && L.Words.length > 0 && Lines.length > 1 && speech.can_speak {
+			if !Speaking {
+				Speaking = true
+				Voice.Text = L.Words.copy
+				Voice.start
+			}
+		}
+		C.redraw
+	}
+
+	void said {
+		Speaking = false
+	}
+
+	// ---- hearing
+
+	void listen {
+		if Listening || Recording || Hearing {
+			stop_listening
+			return
+		}
+		if speech.can_hear_live {
+			if speech.start_hearing "" {
+				Listening = true
+				Partial = ""
+				tell "listening"
+			} else {
+				answer "The phone's speech recognizer couldn't start.", "problem", ""
+			}
+		} else if speech.can_hear {
+			Mic = sound.record
+			Recording = true
+			Partial = ""
+			tell "recording"
+		} else {
+			answer Phone ? "This phone has no speech recognizer: type instead." : "There's no Whisper to hear with: type instead (or install whisper.cpp).", "problem", ""
+			set_typing true
+		}
+		C.redraw
+	}
+
+	void stop_listening {
+		if Listening {
+			speech.stop_hearing
+		} else if Recording {
+			Mic.stop
+			Recording = false
+			str Path = folder + "/said.wav"
+			Mic.save Path
+			Ears.Path = Path.copy
+			Hearing = true
+			Ears.start
+		}
+		C.redraw
+	}
+
+	void heard {
+		Hearing = false
+		tell "heard: " + Ears.Heard
+		str Said = Ears.Heard.copy
+		if Said.length > 0 {
+			asked Said
+		}
+		C.redraw
+	}
+
+	// ---- time
+
+	void tick {
+		if Listening {
+			str State = speech.hearing_state
+			str So = speech.hearing
+			if So != Partial {
+				Partial = So.copy
+				C.redraw
+			}
+			if State == "asking" {
+				Listening = false
+				answer "Allow CabAsk to use the microphone, then tap it again.", "problem", ""
+			} else if speech.heard_all {
+				Listening = false
+				str Said = speech.hearing.trim
+				tell "heard: " + Said
+				if Said.length > 0 && State == "heard" {
+					asked Said
+				}
+				C.redraw
+			}
+		}
+		// (timers counting down, the thinking dots)
+		bool Counting = false
+		long Now = seconds_now
+		int Rang = -1
+		for I in Lines.length {
+			if Lines[I].Card == "timer" && Lines[I].Ends > Now {
+				Counting = true
+			} else if Lines[I].Card == "timer" && Lines[I].Ends > 0 && !Lines[I].Kept {
+				Rang = (int)I
+			}
+		}
+		// (a timer with no alarm kept, done while CabAsk's open: said here)
+		if Rang >= 0 {
+			Lines[Rang].Ends = -1
+			str Title = Lines[Rang].Title.copy
+			desktop.notify "CabAsk", Title + ": time's up"
+			sound.play_notes "C6 E6 G6 C7", 160
+			tell "rang " + Title
+		}
+		if Counting || Thinking || Recording || Hearing {
+			C.redraw
+		}
+	}
+
+	// ---- drawing
+
+	void zone_add double X, double Y, double W, double H, const str &What, int N {
+		Zones.add zone{.X = X, .Y = Y, .W = W, .H = H, .What = What.copy, .N = N}
+	}
+
+	str font const str &Face, int Points {
+		return Face + " " + ((int)((double)Points * S + 0.5)).text
+	}
+
+	// the words in lines no wider than Width, in the canvas's font now
+	list str wrapped const str &Words, double Width {
+		list str Out
+		for Para in Words.split "\n" {
+			str Now = ""
+			for W in Para.split " " {
+				str Try = Now.length > 0 ? Now + " " + W : W.copy
+				if Now.length > 0 && C.text_width(Try) > Width {
+					Out.add Now.copy
+					Now = W.copy
+				} else {
+					Now = Try.copy
+				}
+			}
+			Out.add Now.copy
+		}
+		return Out
+	}
+
+	void draw {
+		Zones.clear
+		C.fill_with look.window_fill
+		double W = (double)C.width
+		double H = (double)C.height
+		double G = look.gap
+		double Fit = W / 360.0 < H / 640.0 ? W / 360.0 : H / 640.0
+		S = Fit < 1.0 ? 1.0 : (Fit > 1.3 ? 1.3 : Fit)
+		if Phone {
+			S = S < 1.15 ? 1.15 : S
+		}
+		draw_top W
+		double Bottom = bottom_height
+		double Y = TOP_H * S + G
+		double Ch = H - Y - Bottom - G
+		look.card_at C, 0.0, Y, W, Ch
+		if SettingsOpen {
+			draw_settings 0.0, Y, W, H - Y
+			return
+		}
+		draw_lines 0.0, Y, W, Ch
+		draw_bottom 0.0, H - Bottom, W, Bottom
+		if ShowZones {
+			for Z in Zones {
+				println "zone |" + Z.What + "|" + Z.N.text + " " + ((int)(Z.X + Z.W / 2.0)).text + " " + ((int)(Z.Y + Z.H / 2.0)).text
+			}
+		}
+	}
+
+	double bottom_height {
+		return (Typing ? 76.0 : 110.0) * S
+	}
+
+	void draw_top double W {
+		double Th = TOP_H * S
+		look.card_at C, 0.0, 0.0, W, Th
+		double M = 12.0 * S
+		C.set_color ACCENT
+		C.fill_round_rectangle 14.0, (Th - 36.0 * S) / 2.0, 36.0 * S, 36.0 * S, look.control_radius
+		C.set_color ON_ACCENT
+		C.set_line_width 2.2
+		double Ix = 14.0 + 6.0 * S
+		double Iy = (Th - 36.0 * S) / 2.0 + 6.0 * S
+		C.path Ix, Iy, S, "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"
+		C.set_font font("Sans Bold", 18)
+		C.set_color TEXT
+		C.write 14.0 + 46.0 * S, (Th - 22.0 * S) / 2.0, "CabAsk"
+		double B = 46.0 * S
+		double By = (Th - B) / 2.0
+		top_button W - M - B, By, B, SettingsOpen ? "close" : "settings", "settings"
+		if !SettingsOpen {
+			top_button W - M - B * 2.0 - 8.0, By, B, "keyboard", "keyboard"
+		}
+	}
+
+	void top_button double X, double Y, double B, const str &Icon, const str &What {
+		C.set_color FIELD
+		C.fill_round_rectangle X, Y, B, B, look.control_radius
+		look.icon C, Icon, X + (B - 24.0 * S) / 2.0, Y + (B - 24.0 * S) / 2.0, 24.0 * S, SUBTEXT
+		zone_add X, Y, B, B, What, 0
+		C.part "button", What == "settings" ? (SettingsOpen ? "Close the settings" : "Settings") : "Type", X, Y, B, B
+	}
+
+	// a line's height, as drawn Width wide
+	double line_height const line &L, double Width {
+		C.set_font font("Sans", 16)
+		double Lh = 22.0 * S
+		double Wide = L.Mine ? Width * 0.78 - 28.0 * S : Width - 8.0
+		double H = (double)wrapped(L.Words, Wide).length * Lh + (L.Mine ? 24.0 * S : 4.0)
+		if L.Card == "event" || L.Card == "timer" || L.Card == "cabtalk" {
+			H += 76.0 * S
+		} else if L.Card == "confirm" {
+			H += (L.Kind == "text" ? 158.0 : 132.0) * S + (L.Kind == "text" ? (double)wrapped(L.Message, Width - 60.0 * S).length * Lh : 0.0)
+		} else if L.Card == "list" {
+			H += (double)L.Detail.split("\n").length * 26.0 * S + 24.0 * S
+		}
+		return H
+	}
+
+	void draw_lines double X, double Y, double W, double H {
+		double Pad = 14.0 * S
+		double Width = W - Pad * 2.0
+		// (from the newest, at the foot, upwards)
+		double Total = 0.0
+		list double Heights
+		list line All = Lines.copy
+		for L in All {
+			double Lh = line_height L, Width
+			Heights.add Lh
+			Total += Lh + 12.0 * S
+		}
+		MostScroll = Total - H + Pad * 2.0
+		MostScroll = MostScroll < 0.0 ? 0.0 : MostScroll
+		Scroll = Scroll > MostScroll ? MostScroll : Scroll
+		C.clip X, Y + 4.0, W, H - 8.0
+		double At = Y + H - Pad + Scroll
+		if Thinking || Hearing {
+			C.set_font font("Sans", 16)
+			C.set_color SUBTEXT
+			long Dots = (gui.now_ms / 400) % 4
+			str Shown = Thinking ? "Thinking" : "Hearing you"
+			for D in Dots {
+				Shown += "."
+			}
+			At -= 26.0 * S
+			C.write X + Pad, At, Shown
+			At -= 8.0 * S
+		}
+		for long I = Lines.length - 1; I >= 0; I-- {
+			double Lh = Heights[I]
+			At -= Lh
+			if At + Lh >= Y && At <= Y + H {
+				draw_line (int)I, X + Pad, At, Width
+			}
+			At -= 12.0 * S
+		}
+		C.unclip
+	}
+
+	void draw_line int N, double X, double Y, double Width {
+		line L = Lines[N].copy
+		C.set_font font("Sans", 16)
+		double Lh = 22.0 * S
+		double Wide = L.Mine ? Width * 0.78 - 28.0 * S : Width - 8.0
+		list str Rows = wrapped L.Words, Wide
+		double At = Y
+		if L.Mine {
+			double Most = 0.0
+			for R in Rows {
+				double Rw = C.text_width R
+				Most = Rw > Most ? Rw : Most
+			}
+			double Bw = Most + 28.0 * S
+			double Bh = (double)Rows.length * Lh + 20.0 * S
+			C.set_color BORDER
+			C.fill_round_rectangle X + Width - Bw, At, Bw, Bh, 14.0 * S
+			C.set_color TEXT
+			for R in Rows {
+				C.write X + Width - Bw + 14.0 * S, At + 10.0 * S, R
+				At += Lh
+			}
+			return
+		}
+		C.set_color L.Card == "problem" ? WARM.copy : TEXT.copy
+		for R in Rows {
+			C.write X, At, R
+			At += Lh
+		}
+		At += 8.0 * S
+		if L.Card == "event" {
+			card_box X, At, Width, 64.0 * S
+			C.set_color ACCENT
+			C.fill_round_rectangle X + 12.0 * S, At + 10.0 * S, 44.0 * S, 44.0 * S, look.control_radius
+			look.icon C, "check", X + 22.0 * S, At + 20.0 * S, 24.0 * S, ON_ACCENT
+			C.set_font font("Sans Bold", 16)
+			C.set_color TEXT
+			C.write X + 68.0 * S, At + 12.0 * S, look.fitted(C, L.Title, Width - 80.0 * S)
+			C.set_font font("Sans", 13)
+			C.set_color SUBTEXT
+			C.write X + 68.0 * S, At + 34.0 * S, look.fitted(C, L.Detail, Width - 80.0 * S)
+		} else if L.Card == "timer" {
+			card_box X, At, Width, 64.0 * S
+			long Left = L.Ends - seconds_now
+			bool Going = L.Ends > 0 && Left > 0
+			C.set_font font("Sans Bold", 26)
+			C.set_color Going ? TEXT.copy : FAINT.copy
+			str Count = Going ? (Left / 60).text + ":" + (Left % 60 < 10 ? "0" : "") + (Left % 60).text : (L.Ends == 0 ? "Cancelled" : "Time's up")
+			C.write X + 14.0 * S, At + 14.0 * S, Count
+			C.set_font font("Sans", 13)
+			C.set_color SUBTEXT
+			C.write X + 14.0 * S + C.text_width(Count) + 120.0 * S, At + 24.0 * S, ""
+			if Going {
+				small_button X + Width - 96.0 * S, At + 10.0 * S, 84.0 * S, "Stop", STOP_RED, "#ffffff", "timer stop", N
+			}
+		} else if L.Card == "cabtalk" {
+			card_box X, At, Width, 64.0 * S
+			C.set_font font("Sans Bold", 16)
+			C.set_color TEXT
+			C.write X + 14.0 * S, At + 20.0 * S, "CabTalk"
+			small_button X + Width - 110.0 * S, At + 10.0 * S, 98.0 * S, "Open", ACCENT, ON_ACCENT, "cabtalk", N
+		} else if L.Card == "list" {
+			list str Items = L.Detail.split "\n"
+			double Bh = (double)Items.length * 26.0 * S + 16.0 * S
+			card_box X, At, Width, Bh
+			C.set_font font("Sans", 15)
+			double Iy = At + 8.0 * S
+			for It in Items {
+				C.set_color TEXT
+				C.write X + 14.0 * S, Iy, look.fitted(C, It, Width - 28.0 * S)
+				Iy += 26.0 * S
+			}
+		} else if L.Card == "confirm" {
+			bool Text = L.Kind == "text"
+			list str Msg = wrapped L.Message, Width - 60.0 * S
+			double Bh = (Text ? 150.0 * S + (double)Msg.length * Lh : 124.0 * S)
+			C.set_color FIELD
+			C.fill_round_rectangle X, At, Width, Bh, look.control_radius * 1.5
+			if L.State.length == 0 {
+				C.set_color ACCENT
+				C.set_line_width 2.0
+				C.round_rectangle X, At, Width, Bh, look.control_radius * 1.5
+			}
+			double Cy = At + 12.0 * S
+			C.set_color GOOD
+			C.fill_circle X + 34.0 * S, Cy + 20.0 * S, 20.0 * S
+			C.set_font font("Sans Bold", 17)
+			C.set_color ON_ACCENT
+			str Initial = L.Title.length > 0 ? L.Title[0 to 0].upper : "?"
+			look.write_centered C, X + 34.0 * S, Cy + 9.0 * S, Initial
+			C.set_font font("Sans Bold", 16)
+			C.set_color TEXT
+			C.write X + 64.0 * S, Cy + 2.0 * S, look.fitted(C, L.Title, Width - 80.0 * S)
+			C.set_font font("Sans", 13)
+			C.set_color SUBTEXT
+			C.write X + 64.0 * S, Cy + 22.0 * S, L.Number
+			Cy += 52.0 * S
+			if Text {
+				double Mh = (double)Msg.length * Lh + 16.0 * S
+				C.set_color BORDER
+				C.fill_round_rectangle X + 12.0 * S, Cy, Width - 24.0 * S, Mh, look.control_radius
+				C.set_font font("Sans", 16)
+				C.set_color TEXT
+				double My = Cy + 8.0 * S
+				for R in Msg {
+					C.write X + 24.0 * S, My, R
+					My += Lh
+				}
+				Cy += Mh + 10.0 * S
+			}
+			if L.State.length == 0 {
+				double Bw = (Width - 36.0 * S) / 2.0
+				small_button X + 12.0 * S, Cy, Bw, "Cancel", BORDER, TEXT, "confirm no", N
+				small_button X + 24.0 * S + Bw, Cy, Bw, Text ? "Send" : "Call", ACCENT, ON_ACCENT, "confirm yes", N
+			} else {
+				C.set_font font("Sans Bold", 15)
+				C.set_color L.State == "failed" ? WARM.copy : (L.State == "cancelled" ? SUBTEXT.copy : GOOD.copy)
+				str Said = L.State == "sent" ? "Sent" : (L.State == "called" ? "Calling" : (L.State == "cancelled" ? "Cancelled" : "Didn't work"))
+				C.write X + 14.0 * S, Cy + 8.0 * S, Said
+			}
+		}
+	}
+
+	void card_box double X, double Y, double W, double H {
+		C.set_color FIELD
+		C.fill_round_rectangle X, Y, W, H, look.control_radius * 1.5
+	}
+
+	void small_button double X, double Y, double W, const str &Words, const str &Fill, const str &Ink, const str &What, int N {
+		double H = 46.0 * S
+		C.set_color Fill
+		C.fill_round_rectangle X, Y, W, H, look.control_radius
+		C.set_font font("Sans Bold", 16)
+		C.set_color Ink
+		look.write_centered C, X + W / 2.0, Y + (H - 20.0 * S) / 2.0, Words
+		zone_add X, Y, W, H, What, N
+		C.part "button", Words, X, Y, W, H
+	}
+
+	void draw_bottom double X, double Y, double W, double H {
+		look.card_at C, X, Y, W, H
+		double Pad = 14.0 * S
+		if Typing {
+			double Bw = 84.0 * S
+			double Fh = H - Pad * 2.0
+			C.set_color FIELD
+			C.fill_round_rectangle X + Pad, Y + Pad, W - Pad * 3.0 - Bw, Fh, look.control_radius
+			C.set_font font("Sans", 16)
+			C.set_color TEXT
+			if Writing.Text.length == 0 {
+				C.set_color FAINT
+				C.write X + Pad + 14.0 * S, Y + Pad + (Fh - 20.0 * S) / 2.0, "Ask something…"
+			}
+			C.set_color TEXT
+			Writing.draw C, X + Pad + 12.0 * S, Y + Pad, W - Pad * 3.0 - Bw - 24.0 * S, Fh, true
+			zone_add X + Pad, Y + Pad, W - Pad * 3.0 - Bw, Fh, "writing", 0
+			small_button W - Pad - Bw, Y + (H - 46.0 * S) / 2.0, Bw, "Ask", ACCENT, ON_ACCENT, "send", 0
+			return
+		}
+		bool Busy = Listening || Recording
+		double Bh = 72.0 * S
+		double By = Y + (H - Bh) / 2.0
+		C.set_color Busy ? STOP_RED : ACCENT.copy
+		C.fill_round_rectangle X + Pad, By, W - Pad * 2.0, Bh, Bh / 2.0
+		str Words = Listening ? (Partial.length > 0 ? Partial.copy : "Listening…") : (Recording ? "Listening… tap to stop" : (Hearing ? "Hearing you…" : "Tap to speak"))
+		C.set_font font("Sans Bold", Busy && Partial.length > 0 ? 16 : 19)
+		str Shown = look.fitted C, Words, W - Pad * 2.0 - 80.0 * S
+		double Tw = C.text_width Shown
+		double Ix = X + W / 2.0 - (Tw + 34.0 * S) / 2.0
+		C.set_color Busy ? "#ffffff" : ON_ACCENT.copy
+		C.set_line_width 2.2
+		C.path Ix, By + (Bh - 26.0 * S) / 2.0, S * 1.1, MIC
+		C.write Ix + 34.0 * S, By + (Bh - 23.0 * S) / 2.0, Shown
+		zone_add X + Pad, By, W - Pad * 2.0, Bh, "speak", 0
+		C.part "button", Busy ? "Stop listening" : "Speak", X + Pad, By, W - Pad * 2.0, Bh
+	}
+
+	// ---- the settings
+
+	void draw_settings double X, double Y, double W, double H {
+		look.card_at C, X, Y, W, H
+		double Pad = 16.0 * S
+		double At = Y + Pad
+		C.set_font font("Sans Bold", 12)
+		C.set_color SUBTEXT
+		C.write X + Pad, At, "THINKING WITH"
+		At += 24.0 * S
+		double Cx = X + Pad
+		Cx += setting_chip(Cx, At, "Offline", "brain", 0, Backend == "offline") + 8.0
+		setting_chip Cx, At, "Gemini (free)", "brain", 1, Backend == "gemini"
+		At += 50.0 * S
+		C.set_font font("Sans", 14)
+		C.set_color SUBTEXT
+		str About = Backend == "offline" ? "Everything's made out here, with nothing sent anywhere: the time, timers, your calendar, texts, calls, apps and settings." : "What the offline brain doesn't know is asked of Gemini, with your key. Everything else stays here."
+		for R in wrapped About, W - Pad * 2.0 {
+			C.write X + Pad, At, R
+			At += 20.0 * S
+		}
+		At += 10.0 * S
+		if Backend == "gemini" {
+			C.set_font font("Sans", 15)
+			C.set_color TEXT
+			C.write X + Pad, At, "Gemini's key"
+			At += 24.0 * S
+			double Fh = 46.0 * S
+			C.set_color FIELD
+			C.fill_round_rectangle X + Pad, At, W - Pad * 2.0, Fh, look.control_radius
+			if EditingKey {
+				C.set_color TEXT
+				Field.draw C, X + Pad + 12.0 * S, At, W - Pad * 2.0 - 24.0 * S, Fh, true
+			} else {
+				C.set_font font("Sans", 15)
+				C.set_color gemini_key.length > 0 ? GOOD.copy : FAINT.copy
+				C.write X + Pad + 12.0 * S, At + (Fh - 19.0 * S) / 2.0, gemini_key.length > 0 ? "Kept ✓ (tap to change)" : "Paste your key here"
+			}
+			zone_add X + Pad, At, W - Pad * 2.0, Fh, "key", 0
+			At += Fh + 18.0 * S
+		}
+		if Phone {
+			C.set_font font("Sans Bold", 12)
+			C.set_color SUBTEXT
+			C.write X + Pad, At, "ON THE PHONE"
+			At += 26.0 * S
+			setting_row X + Pad, At, W - Pad * 2.0, "Say answers aloud", "speak aloud", SpeakAloud
+			At += 56.0 * S
+			small_button X + Pad, At, W - Pad * 2.0, "Be the phone's assistant", BORDER, TEXT, "assistant", 0
+			At += 60.0 * S
+			C.set_font font("Sans", 13)
+			C.set_color SUBTEXT
+			for R in wrapped "Chosen as the digital assistant app, CabAsk opens when you hold Home, and listens straight away.", W - Pad * 2.0 {
+				C.write X + Pad, At, R
+				At += 19.0 * S
+			}
+		}
+		At += 16.0 * S
+		C.set_font font("Sans Bold", 12)
+		C.set_color SUBTEXT
+		C.write X + Pad, At, "ASKS YOU FIRST"
+		At += 24.0 * S
+		C.set_font font("Sans", 14)
+		for R in wrapped "Texts and calls wait for Send or Call. Looking things up, timers, your calendar and opening apps happen straight away.", W - Pad * 2.0 {
+			C.write X + Pad, At, R
+			At += 20.0 * S
+		}
+	}
+
+	double setting_chip double X, double Y, const str &Words, const str &What, int N, bool On {
+		C.set_font font("Sans", 15)
+		double Wd = C.text_width(Words) + 30.0 * S
+		double Ch = 44.0 * S
+		C.set_color On ? ACCENT.copy : FIELD.copy
+		C.fill_round_rectangle X, Y, Wd, Ch, look.control_radius
+		C.set_color On ? ON_ACCENT.copy : TEXT.copy
+		C.write X + 15.0 * S, Y + (Ch - 19.0 * S) / 2.0, Words
+		zone_add X, Y, Wd, Ch, What, N
+		C.part "button", Words, X, Y, Wd, Ch
+		return Wd
+	}
+
+	void setting_row double X, double Y, double W, const str &Words, const str &What, bool On {
+		double Rh = 48.0 * S
+		C.set_color FIELD
+		C.fill_round_rectangle X, Y, W, Rh, look.control_radius
+		C.set_font font("Sans", 16)
+		C.set_color TEXT
+		C.write X + 14.0 * S, Y + (Rh - 20.0 * S) / 2.0, Words
+		look.switch C, X + W - 62.0 * S, Y + (Rh - 26.0) / 2.0, On
+		zone_add X, Y, W, Rh, What, 0
+		C.part "button", Words, X, Y, W, Rh
+	}
+
+	// ---- touch, the mouse, keys
+
+	int zone_at double X, double Y {
+		for I in Zones.length {
+			long J = Zones.length - 1 - I
+			if X >= Zones[J].X && X < Zones[J].X + Zones[J].W && Y >= Zones[J].Y && Y < Zones[J].Y + Zones[J].H {
+				return (int)J
+			}
+		}
+		return -1
+	}
+
+	void clicked {
+		int Z = zone_at((double)C.mouse_x, (double)C.mouse_y)
+		if Z < 0 {
+			if EditingKey {
+				finish_key
+			}
+			return
+		}
+		zone Hit = Zones[Z].copy
+		act_on Hit.What, Hit.N
+		C.redraw
+	}
+
+	void act_on const str &What, int N {
+		if What != "key" && EditingKey {
+			finish_key
+		}
+		if What == "settings" {
+			SettingsOpen = !SettingsOpen
+			set_typing false
+			tell SettingsOpen ? "settings" : "conversation"
+		} else if What == "keyboard" {
+			set_typing !Typing
+		} else if What == "writing" {
+			Writing.press (double)C.mouse_x, (double)C.mouse_y, C.clicks
+		} else if What == "send" {
+			send
+		} else if What == "speak" {
+			listen
+		} else if What == "confirm yes" || What == "confirm no" {
+			confirmed N, What == "confirm yes"
+		} else if What == "timer stop" {
+			if N < Lines.length {
+				desktop.cancel_alarm Lines[N].Id
+				Lines[N].Ends = 0
+				tell "timer stopped"
+			}
+		} else if What == "cabtalk" {
+			deed D = {.Kind = "open", .Words = "CabTalk", .Minutes = -1}
+			open_app D
+		} else if What == "brain" {
+			Backend = N == 1 ? "gemini" : "offline"
+			settings.set "cabask", "brain", Backend
+			tell "brain " + Backend
+		} else if What == "key" {
+			EditingKey = true
+			Field.set ""
+			C.set_typing true
+			C.set_input "password"
+			C.fresh_typing
+		} else if What == "speak aloud" {
+			SpeakAloud = !SpeakAloud
+			settings.set "cabask", "speak", SpeakAloud ? "yes" : "no"
+		} else if What == "assistant" {
+			desktop.ask_default "assistant"
+		}
+	}
+
+	void finish_key {
+		str K = Field.Text.trim
+		EditingKey = false
+		C.set_typing false
+		if K.length > 0 {
+			keep_gemini_key K
+			tell "key kept"
+		}
+	}
+
+	void set_typing bool On {
+		Typing = On
+		C.set_typing On
+		if On {
+			C.set_input "sentences"
+			C.fresh_typing
+		}
+	}
+
+	void send {
+		str Words = Writing.Text.trim
+		Writing.set ""
+		C.fresh_typing
+		asked Words
+	}
+
+	void typed_text_in {
+		str T = typed_text
+		type_in T
+	}
+
+	void type_in const str &Text {
+		if EditingKey {
+			Field.insert Text.replace("\n", "")
+		} else {
+			// (typing begun by the keys themselves: the box opened, but not
+			// made fresh, which would lose the letters coming after this one)
+			if !Typing && !SettingsOpen {
+				Typing = true
+				C.set_typing true
+				C.set_input "sentences"
+			}
+			Writing.insert Text.replace("\n", " ")
+		}
+		C.redraw
+	}
+
+	bool one_character const str &K const {
+		if K.length == 0 {
+			return false
+		}
+		if ((int)K[0] & 255) >= 128 {
+			return true
+		}
+		return K.length == 1
+	}
+
+	void keyed {
+		str K = key
+		if K == "escape" {
+			if EditingKey {
+				finish_key
+			} else if SettingsOpen {
+				SettingsOpen = false
+			} else if Typing {
+				set_typing false
+			} else if Listening || Recording {
+				stop_listening
+			}
+			C.redraw
+			return
+		}
+		if K == "ctrl+space" {
+			listen
+			return
+		}
+		if K == "enter" || K == "return" {
+			if EditingKey {
+				finish_key
+			} else if Typing {
+				send
+			}
+			C.redraw
+			return
+		}
+		if Phone && one_character(K) {
+			type_in K
+			return
+		}
+		bool Done = EditingKey ? Field.key(K) : (Typing ? Writing.key(K) : false)
+		if Done {
+			C.redraw
+		}
+	}
+
+	void wheeled {
+		Scroll += C.wheel_steps * 60.0
+		Scroll = Scroll < 0.0 ? 0.0 : (Scroll > MostScroll ? MostScroll : Scroll)
+		C.redraw
+	}
+
+	void panned {
+		Scroll += C.pan_dy
+		Scroll = Scroll < 0.0 ? 0.0 : (Scroll > MostScroll ? MostScroll : Scroll)
+		C.redraw
+	}
+
+	// (each thing told as it happens: for the tests)
+	void tell const str &Words {
+		if Tells {
+			println Words
+		}
+	}
+}
+
+int main {
+	asker A
+	A.run
+	return 0
+}
