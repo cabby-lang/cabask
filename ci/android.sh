@@ -33,7 +33,10 @@ for try in 1 2; do
 done
 adb exec-out screencap -p > shots/android-start.png
 adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1
-# (a question typed, then asked)
+# (a question typed, then asked: a space first opens the typing, as a tap
+# on the keyboard button would, and the words a moment later)
+adb shell input keyevent KEYCODE_SPACE
+sleep 2
 adb shell input text "what%stime%sis%sit"
 sleep 2
 adb shell input keyevent KEYCODE_ENTER
