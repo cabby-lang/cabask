@@ -751,6 +751,10 @@ object asker : gui.window {
 	// ---- drawing
 
 	void zone_add double X, double Y, double W, double H, const str &What, int N {
+		// (lit with the mouse over it: it does something when clicked)
+		if What != "writing" {
+			C.clickable X, Y, W, H
+		}
 		Zones.add zone{.X = X, .Y = Y, .W = W, .H = H, .What = What.copy, .N = N}
 	}
 
