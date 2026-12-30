@@ -27,6 +27,10 @@ has() { grep -qF -- "$1" "$WORK/out" || fail "$2"; }
 export CABBY_LOOK="$HERE/look" CABBY_SOUND=none CABASK_TELL=1 LANG=C.UTF-8
 export SDL_VIDEO_DRIVER=${SDL_VIDEO_DRIVER:-offscreen}
 export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/home/.config" XDG_DATA_HOME="$WORK/home/.local/share"
+# (its saved things where the tests put them on a Mac too, whose own are in
+# Application Support; and no keyring, a Mac's Keychain asked first: never
+# someone's own key read, or sent to the pretend Gemini. Cabby 1.136.0)
+export CABBY_SAVE_FOLDERS="$XDG_DATA_HOME" CABBY_KEYRING=none
 export CABASK_TODAY=2026-12-29 CABASK_NOW=18:40
 # (not your desktop's keyring, with your own key in it: no session bus)
 unset DBUS_SESSION_BUS_ADDRESS
