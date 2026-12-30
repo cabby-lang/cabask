@@ -28,6 +28,11 @@ export CABBY_LOOK="$HERE/look" CABBY_SOUND=none CABASK_TELL=1 LANG=C.UTF-8
 export SDL_VIDEO_DRIVER=${SDL_VIDEO_DRIVER:-offscreen}
 export HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/home/.config" XDG_DATA_HOME="$WORK/home/.local/share"
 export CABASK_TODAY=2026-12-29 CABASK_NOW=18:40
+# (not your desktop's keyring, with your own key in it: no session bus)
+unset DBUS_SESSION_BUS_ADDRESS
+export XDG_RUNTIME_DIR="$WORK/run"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
 mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
 # the pretend phone: Sam and Mum, no texts or calls yet
 export CABBY_CALLS="$WORK/phone" CABBY_MESSAGES="$WORK/phone"
