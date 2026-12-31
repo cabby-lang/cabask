@@ -1056,6 +1056,10 @@ object asker : gui.window {
 			C.set_color TEXT
 			Writing.draw C, X + Pad + 12.0 * S, Y + Pad, W - Pad * 3.0 - Bw - 24.0 * S, Fh, true
 			zone_add X + Pad, Y + Pad, W - Pad * 3.0 - Bw, Fh, "writing", 0
+			if !EditingKey {
+				// (on a phone, only a touch on it brings the keyboard back)
+				C.set_typing_at X + Pad, Y + Pad, W - Pad * 3.0 - Bw, Fh
+			}
 			small_button W - Pad - Bw, Y + (H - 46.0 * S) / 2.0, Bw, "Ask", ACCENT, ON_ACCENT, "send", 0
 			return
 		}
@@ -1108,6 +1112,7 @@ object asker : gui.window {
 			C.set_color FIELD
 			C.fill_round_rectangle X + Pad, At, W - Pad * 2.0, Fh, look.control_radius
 			if EditingKey {
+				C.set_typing_at X + Pad, At, W - Pad * 2.0, Fh
 				C.set_color TEXT
 				Field.draw C, X + Pad + 12.0 * S, At, W - Pad * 2.0 - 24.0 * S, Fh, true
 			} else {
