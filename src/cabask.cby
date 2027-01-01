@@ -123,6 +123,17 @@ object asker : gui.window {
 	bool Hearing                 // Whisper at work
 	str Partial                  // what's been heard so far
 
+	// a card's edge: lit on every card while the window has the keys (as
+	// Cabpatch's border would be, round the whole window), plain without
+	str card_edge const {
+		return has_focus ? ACCENT.copy : BORDER.copy
+	}
+
+	// (the keys come or go: its cards drawn again, lit or not)
+	void keys_moved {
+		C.redraw
+	}
+
 	void build {
 		set_title "CabAsk"
 		set_size 440, 760
@@ -160,6 +171,7 @@ object asker : gui.window {
 		if Phone && speech.can_hear_live {
 			listen
 		}
+		on_focus keys_moved
 	}
 
 	// ---- keeping things
@@ -782,6 +794,7 @@ object asker : gui.window {
 	}
 
 	void draw {
+		str CardEdge = card_edge
 		Zones.clear
 		C.fill_with look.window_fill
 		double W = (double)C.width
@@ -796,7 +809,7 @@ object asker : gui.window {
 		double Bottom = bottom_height
 		double Y = TOP_H * S + G
 		double Ch = H - Y - Bottom - G
-		look.card_at C, 0.0, Y, W, Ch
+		look.card_edged C, 0.0, Y, W, Ch, CardEdge
 		if SettingsOpen {
 			draw_settings 0.0, Y, W, H - Y
 			return
@@ -815,8 +828,9 @@ object asker : gui.window {
 	}
 
 	void draw_top double W {
+		str CardEdge = card_edge
 		double Th = TOP_H * S
-		look.card_at C, 0.0, 0.0, W, Th
+		look.card_edged C, 0.0, 0.0, W, Th, CardEdge
 		double M = 12.0 * S
 		C.set_color ACCENT
 		C.fill_round_rectangle 14.0, (Th - 36.0 * S) / 2.0, 36.0 * S, 36.0 * S, look.control_radius
@@ -1040,7 +1054,8 @@ object asker : gui.window {
 	}
 
 	void draw_bottom double X, double Y, double W, double H {
-		look.card_at C, X, Y, W, H
+		str CardEdge = card_edge
+		look.card_edged C, X, Y, W, H, CardEdge
 		double Pad = 14.0 * S
 		if Typing {
 			double Bw = 84.0 * S
@@ -1084,7 +1099,8 @@ object asker : gui.window {
 	// ---- the settings
 
 	void draw_settings double X, double Y, double W, double H {
-		look.card_at C, X, Y, W, H
+		str CardEdge = card_edge
+		look.card_edged C, X, Y, W, H, CardEdge
 		double Pad = 16.0 * S
 		double At = Y + Pad
 		C.set_font font("Sans Bold", 12)
