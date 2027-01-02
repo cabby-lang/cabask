@@ -125,7 +125,7 @@ mkdir -p "$XDG_CONFIG_HOME/cabask"
 printf 'brain gemini\n' > "$XDG_CONFIG_HOME/cabask/settings"
 mkdir -p "$XDG_DATA_HOME/cabask"
 printf 'secret-key-123' > "$XDG_DATA_HOME/cabask/gemini-key"
-CABASK_GEMINI="http://127.0.0.1:$PORT" run "$TYPE $(say "what's the capital of Australia") wait 1500; $(say "let Sam know I'm running late") wait 1500; $(shot gemini)"
+(CABASK_GEMINI="http://127.0.0.1:$PORT" run "$TYPE $(say "what's the capital of Australia") wait 1500; $(say "let Sam know I'm running late") wait 1500; $(shot gemini)") || exit 1
 grep -q "brain" "$XDG_CONFIG_HOME/cabask/settings" || fail "the settings' file"
 has "answer: Canberra is the capital of Australia." "Gemini's answer"
 has "confirm text Sam Taylor 0412345678: Running late, see you at five" "Gemini's text, shown first"
